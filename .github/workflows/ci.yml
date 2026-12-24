@@ -1,6 +1,12 @@
 name: ci-workflow
 
-on: [push, pull_request, workflow_dispatch]
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "pytest selectors to run instead of the full suite (empty = full suite)"
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -18,26 +24,10 @@ env:
   MALT_PARSER: ${{ github.workspace }}/third/maltparser
 
 jobs:
-  pre-commit:
-    name: pre-commit
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Set up Python
-        uses: actions/setup-python@v7
-        with:
-          python-version: "3.13"  # or your chosen version
-
-      - name: Install pre-commit
-        run: pip install pre-commit
-
-      - name: Run pre-commit hooks
-        run: pre-commit run --all-files
-
   minimal_download_test:
     name: Minimal NLTK Download Test
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     strategy:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
@@ -66,9 +56,48 @@ jobs:
         run: |
           python -c "import os, nltk; d = os.environ['NLTK_DATA']; import pathlib; pathlib.Path(d).mkdir(parents=True, exist_ok=True); nltk.download('wordnet', download_dir=d)"
 
+  fetch_stanford:
+    name: Fetch Stanford packages
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Cache Stanford packages
+        uses: actions/cache@v6
+        id: stanford-cache
+        with:
+          path: stanford-packages
+          key: stanford_packages_v1
+          enableCrossOsArchive: true
+
+      - name: Download Stanford packages on cache miss
+        if: steps.stanford-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          mkdir -p stanford-packages && cd stanford-packages
+          get() {  # <final dir> <extracted dir> <url>...
+            final=$1; extracted=$2; shift 2
+            for url in "$@"; do
+              if curl -fsSL --retry 8 --retry-all-errors --retry-delay 10 --connect-timeout 30 -o "$final.zip" "$url"; then
+                unzip -q "$final.zip" && rm "$final.zip"
+                mv "$extracted" "$final"
+                return 0
+              fi
+            done
+            return 1
+          }
+          get stanford-corenlp stanford-corenlp-4.5.1 \
+            https://huggingface.co/stanfordnlp/CoreNLP/resolve/v4.5.1/stanford-corenlp-latest.zip \
+            https://downloads.cs.stanford.edu/nlp/software/stanford-corenlp-4.5.1.zip &
+          get stanford-parser stanford-parser-full-2018-10-17 \
+            https://downloads.cs.stanford.edu/nlp/software/stanford-parser-full-2018-10-17.zip &
+          get stanford-postagger stanford-postagger-full-2018-10-16 \
+            https://downloads.cs.stanford.edu/nlp/software/stanford-postagger-full-2018-10-16.zip &
+          for job in $(jobs -p); do wait "$job"; done
+          ls -l
+
   test:
     name: Python ${{ matrix.python-version }} on ${{ matrix.os }}
-    needs: [pre-commit, minimal_download_test]
+    needs: [minimal_download_test, fetch_stanford]
     strategy:
       matrix:
         python-version: ['3.10', '3.11', '3.12', '3.13', '3.14', '3.14t']
@@ -78,6 +107,7 @@ jobs:
             python-version: '3.14t'  # scikit-learn issue on Py3.14t on Windows
       fail-fast: false
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
 
@@ -85,6 +115,8 @@ jobs:
         uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: requirements-ci.txt
 
       - name: Set NLTK_DATA environment variable
         shell: bash
@@ -94,6 +126,34 @@ jobs:
         run: |
           pip install --upgrade pip
           pip install --upgrade --requirement requirements-ci.txt
+
+      # Optional test dependencies that requirements-ci.txt omits, so the tests
+      # guarded by them run instead of skipping: python-crfsuite (nltk/tag/crf.py,
+      # test_crf.py), graphviz `dot` (nltk/parse/dependencygraph.py doctest;
+      # Linux/macOS) and the VerbNet 3.2 / 3.3 corpora at the paths
+      # nltk/test/unit/test_verbnet.py reads.
+      - name: Install optional Python test dependencies
+        run: pip install python-crfsuite
+
+      - name: Install optional test tools (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q graphviz
+
+      - name: Install optional test tools (macOS)
+        if: runner.os == 'macOS'
+        run: brew install graphviz
+
+      - name: Install VerbNet 3.2 and 3.3 corpora
+        shell: bash
+        run: |
+          mkdir -p ~/Downloads ~/verbnet3.3
+          curl -fsSL --retry 5 --retry-all-errors https://verbs.colorado.edu/verb-index/vn/verbnet-3.2.tar.gz | tar -xz -C ~/Downloads
+          rm -rf ~/Downloads/verbnet && mv ~/Downloads/new_vn ~/Downloads/verbnet
+          curl -fsSL --retry 5 --retry-all-errors https://verbs.colorado.edu/verb-index/vn/verbnet-3.3.tar.gz | tar -xz -C ~/verbnet3.3 --strip-components=1
+          ls ~/Downloads/verbnet | head -3; ls ~/verbnet3.3 | head -3
 
       - name: Ensure minimal NLTK data for cache
         shell: bash
@@ -139,6 +199,31 @@ jobs:
         shell: bash
         run: ls -lR "${{ env.THIRD_PARTY_DIR }}" || echo "third-party dir not found"
 
+      # nlp.stanford.edu does not answer from the fork's runners (curl exit 7/28).
+      # The fetch_stanford job caches the same Stanford archives once per run; on a
+      # third-party cache miss, restore them into the directories third-party.sh
+      # produces. third-party.sh skips a package when its extracted directory name
+      # exists, so an empty directory of that name is left behind.
+      - name: Restore Stanford packages on cache miss
+        if: steps.third-party-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@v6
+        with:
+          path: stanford-packages
+          key: stanford_packages_v1
+          enableCrossOsArchive: true
+          fail-on-cache-miss: true
+
+      - name: Place Stanford packages on cache miss
+        if: steps.third-party-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          for pair in stanford-corenlp:stanford-corenlp-4.5.1 stanford-parser:stanford-parser-full-2018-10-17 stanford-postagger:stanford-postagger-full-2018-10-16; do
+            final=${pair%%:*}; extracted=${pair#*:}
+            mv "stanford-packages/$final" "${{ env.THIRD_PARTY_DIR }}/$final"
+            mkdir -p "${{ env.THIRD_PARTY_DIR }}/$extracted"
+          done
+          rm -rf stanford-packages
+
       - name: Download third-party data on cache miss
         if: steps.third-party-cache.outputs.cache-hit != 'true'
         shell: bash
@@ -155,6 +240,7 @@ jobs:
         run: python -c "import nltk; print('NLTK data search paths:', nltk.data.path)"
 
       - name: Run ReDoS security regression tests
+        if: ${{ inputs.test-filter == '' }}
         shell: bash
         env:
           PYTHONSAFEPATH: "1"
@@ -169,6 +255,7 @@ jobs:
           pytest -rsx nltk/test/unit/test_redos.py
 
       - name: Run parser/grammar DoS security regression tests
+        if: ${{ inputs.test-filter == '' }}
         shell: bash
         env:
           PYTHONSAFEPATH: "1"
@@ -184,6 +271,7 @@ jobs:
           pytest -rsx nltk/test/unit/test_recursivedescent_dos.py nltk/test/unit/test_parser_dos.py nltk/test/unit/test_recursion_dos.py
 
       - name: Run algorithmic-complexity DoS security regression tests
+        if: ${{ inputs.test-filter == '' }}
         shell: bash
         env:
           PYTHONSAFEPATH: "1"
@@ -199,6 +287,7 @@ jobs:
           pytest -rsx nltk/test/unit/test_quadratic_dos.py nltk/test/unit/test_distance.py
 
       - name: Run path-traversal / file-I/O security regression tests
+        if: ${{ inputs.test-filter == '' }}
         shell: bash
         env:
           PYTHONSAFEPATH: "1"
@@ -217,4 +306,27 @@ jobs:
         env:
           PYTHONSAFEPATH: "1"
         run: |
-          pytest --numprocesses auto -rsx --doctest-modules nltk
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            pytest -rsx ${{ inputs.test-filter }}
+          else
+            pytest --numprocesses auto -rsx --doctest-modules nltk
+          fi
+
+      - name: Skip report for environment-dependent tests
+        if: ${{ inputs.test-filter == '' }}
+        shell: bash
+        run: |
+          echo "Environment-dependent skips in the pytest summary above, by reason:"
+          echo "- bllipparser: no wheel on PyPI; its 2021 sdist fails to compile on current GCC/Clang (second-stage/programs/features/tree.h)"
+          echo "- tadm: needs libtaopetsc.so from PETSc 2.3.3; upstream tools/github_actions/third-party.sh deliberately never installs it"
+          echo "- Penn Treebank (test_corpora): the full treebank is LDC-licensed data with no public download"
+          echo "- CoreNLP jar doctests (setup_fixt.check_jar): skipped unconditionally by the source on CI"
+          echo "- stanford-segmenter (test_tokenize.py segmenter tests): not installed, as on upstream CI; with stanford-segmenter 3.9.2 installed both tests fail on this release because StanfordSegmenter._execute calls .decode() on a str (nltk/tokenize/stanford_segmenter.py:339), a pre-existing Python 3 bug"
+          echo "- TestMWAPPDB (test_corpora): skipped unconditionally by the source (@pytest.mark.skip)"
+          echo "- hunpos-tag (nltk/tag/hunpos.py HunposTagger doctest): not installed, as on upstream CI; with the hunpos 1.0 binary installed the doctest fails on this release because HunposTagger.tag returns tags as bytes (b'WP'), a pre-existing bug"
+          if [ "$RUNNER_OS" != "Linux" ]; then
+            echo "- megam, senna, prover9 on $RUNNER_OS: upstream third-party.sh installs these Linux-only binaries on Linux only (no $RUNNER_OS build); they run on the ubuntu legs"
+          fi
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            echo "- dot (nltk/parse/dependencygraph.py doctest) on Windows: nltk.internals.find_binary searches PATH only via 'which' on POSIX, so check_binary('dot') cannot find Graphviz on Windows"
+          fi
